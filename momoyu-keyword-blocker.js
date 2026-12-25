@@ -1,11 +1,11 @@
 // ==UserScript==
 // @name         摸摸鱼关键词屏蔽
 // @namespace    my-violentmonkey-scripts
-// @version      0.2.12
-// @description  在摸摸鱼、多摸鱼热榜、LINUX DO 中按关键词屏蔽条目，并支持关键词导入导出。
+// @version      0.2.13
+// @description  在摸摸鱼、多摸鱼热榜与今日鱼获、LINUX DO 中按关键词屏蔽条目，并支持关键词导入导出。
 // @author       jasonz3157
 // @match        https://momoyu.cc/*
-// @match        https://duomoyu.com/hot-list*
+// @match        https://duomoyu.com/*
 // @match        https://linux.do/*
 // @icon         https://momoyu.cc/favicon32.ico
 // @grant        GM_addStyle
@@ -29,16 +29,24 @@
   const WEBDAV_CONFIG_KEY = 'momoyu-keyword-blocker-webdav-config';
   const SYNC_FILE_NAME = 'keywords.json';
   const DEFAULT_SITE_CONFIG = {
-    itemSelector: '.hot-content > li, ul.news-list > li.news',
+    itemSelector: '.hot-content > li',
     titleSelector: 'a[title]',
     observeContentChanges: false,
   };
+  const DUOMOYU_CONFIG = {
+    hosts: ['duomoyu.com'],
+    itemSelector: 'ul.news-list > li.news, .catch-lead-list > li, .catch-list > app-catch-card',
+    titleSelector: '.news-title > a, .news-title > span:first-child, .catch-lead-headline, .catch-card-link',
+    observeContentChanges: true,
+  };
   const SITE_CONFIGS = [
+    DUOMOYU_CONFIG,
     {
       hosts: ['linux.do'],
       itemSelector: 'tr.topic-list-item, .topic-list-item, .latest-topic-list-item',
       titleSelector: 'a.title.raw-link.raw-topic-link, a.raw-topic-link, a.topic-title',
       observeContentChanges: true,
+      attributeFilter: ['class', 'title'],
     },
   ];
   const BLOCKED_CLASS = 'mmk-blocked';
@@ -69,7 +77,8 @@
   const pendingTableBlocks = new WeakMap();
 
   GM_addStyle(`
-    .${ORIGINAL_CLASS} {
+    .${ORIGINAL_CLASS},
+    :is(${DUOMOYU_CONFIG.itemSelector}).${BLOCKED_CLASS} > :not(.news-rank, .${PLACEHOLDER_CLASS}) {
       display: none !important;
     }
 
@@ -90,6 +99,14 @@
     .${PLACEHOLDER_CLASS}:hover {
       color: #d33;
       text-decoration: underline;
+    }
+
+    .catch-lead-list > li > .${PLACEHOLDER_CLASS} {
+      padding: 5px 6px;
+    }
+
+    .catch-list > app-catch-card > .${PLACEHOLDER_CLASS} {
+      padding: 18px 22px;
     }
 
     .${TABLE_HIDDEN_CLASS} {
@@ -133,6 +150,19 @@
     #${FLOATING_BUTTON_ID}:hover {
       background: #fff;
       border-color: rgba(0, 0, 0, 0.22);
+    }
+
+    /* 避开多摸鱼的回顶按钮和移动端底部导航. */
+    body:has(app-hot-list) #${FLOATING_BUTTON_ID} {
+      right: 24px;
+      bottom: 82px;
+    }
+
+    @media (max-width: 600px) {
+      body:has(app-hot-list) #${FLOATING_BUTTON_ID} {
+        right: 16px;
+        bottom: calc(128px + env(safe-area-inset-bottom, 0px));
+      }
     }
 
     #${MANAGER_ID} {
@@ -694,6 +724,11 @@
   }
 
   function getMatchText(item) {
+    if (siteConfig === DUOMOYU_CONFIG) {
+      const title = item.querySelector(siteConfig.titleSelector) || item.querySelector('.news-title');
+      return title?.textContent?.trim() || '';
+    }
+
     const original = item.querySelector(`:scope > .${ORIGINAL_CLASS}`) || item;
     const titledLink = original.querySelector(siteConfig.titleSelector);
     const title = titledLink?.getAttribute('title')?.trim();
@@ -702,6 +737,12 @@
   }
 
   function getRankText(item) {
+    if (siteConfig === DUOMOYU_CONFIG) {
+      // 热榜保留原生排名, 只有整张隐藏的鱼获卡片需要补上序号.
+      const rank = item.querySelector('.rank-block .rank')?.textContent?.trim();
+      return rank ? `${rank}. ` : '';
+    }
+
     const original = item.querySelector(`:scope > .${ORIGINAL_CLASS}`) || item;
     const rankElement = original.querySelector('a > span:first-child');
     const rankText = rankElement?.textContent?.trim();
@@ -863,8 +904,12 @@
   }
 
   function blockItem(item, keyword) {
-    if (item.getAttribute(REVEALED_ATTR) === '1') {
-      return;
+    if (item.hasAttribute(REVEALED_ATTR)) {
+      if (item.getAttribute(REVEALED_ATTR) === getRevealKey(item)) {
+        return;
+      }
+
+      item.removeAttribute(REVEALED_ATTR);
     }
 
     if (isTableItem(item)) {
@@ -875,7 +920,8 @@
     let original = item.querySelector(`:scope > .${ORIGINAL_CLASS}`);
     let placeholder = item.querySelector(`:scope > .${PLACEHOLDER_CLASS}`);
 
-    if (!original) {
+    // 保留多摸鱼的 Angular 节点和排名布局, 仅通过 CSS 隐藏原内容.
+    if (!original && siteConfig !== DUOMOYU_CONFIG) {
       original = document.createElement('span');
       original.className = ORIGINAL_CLASS;
 
@@ -914,8 +960,12 @@
     }
   }
 
+  function getRevealKey(item) {
+    return siteConfig === DUOMOYU_CONFIG ? getMatchText(item) : '1';
+  }
+
   function revealItem(item) {
-    item.setAttribute(REVEALED_ATTR, '1');
+    item.setAttribute(REVEALED_ATTR, getRevealKey(item));
     unblockItem(item);
   }
 
@@ -1074,6 +1124,11 @@
       let needsScan = false;
 
       for (const mutation of mutations) {
+        // 多摸鱼刷新时可能原地更新或替换文本节点, 只重查对应条目.
+        if (siteConfig === DUOMOYU_CONFIG && scanChangedNode(mutation.target)) {
+          continue;
+        }
+
         if (mutation.type === 'childList') {
           for (const node of mutation.addedNodes) {
             if (scanAddedNode(node)) {
@@ -1093,14 +1148,13 @@
     const options = {
       childList: true,
       subtree: true,
+      characterData: siteConfig.observeContentChanges,
     };
 
-    // Angular 页面会频繁修改 class。监听这些属性会让回调进入 Angular 的
-    // 变更检测，并与脚本自身的 class 更新互相触发，导致多摸鱼热榜无法完成渲染。
-    if (siteConfig.observeContentChanges) {
-      options.attributeFilter = ['class', 'title'];
+    // 仅在需要的站点监听属性, 避免与多摸鱼的 Angular 变更检测互相触发.
+    if (siteConfig.attributeFilter) {
+      options.attributeFilter = siteConfig.attributeFilter;
       options.attributes = true;
-      options.characterData = true;
     }
 
     observer.observe(document.documentElement, options);
